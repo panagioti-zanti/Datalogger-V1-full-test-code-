@@ -1,0 +1,661 @@
+/*
+  Bike logger bench test: GPS + BNO055 (UART) + 12-LED NeoPixel ring
+  Libraries: TinyGPSPlus, Adafruit NeoPixel, RTClib (Adafruit)
+
+  Wiring
+    GPS TX     -> GPIO17      GPS RX     <- GPIO18
+    BNO055 SCL -> GPIO5       BNO055 SDA <- GPIO4      BNO055 PS1 -> VIN (UART mode)
+    LED ring DIN <- GPIO6
+    SD CS <- GPIO10   SD DI <- GPIO11   SD CLK <- GPIO12   SD DO -> GPIO13
+    SD 5V <- 5V       SD GND - GND      SD LED <- GPIO42 (330 ohm to GND)
+    Button: GPIO7 to GND              Status LED <- GPIO14 (330 ohm to GND)
+    RTC DS3231: SDA <- GPIO8   SCL <- GPIO9   VCC <- 3V3   GND - GND
+
+  Axes (box mounted with X forward)
+    +X forward, Y sideways, +Z up
+    lean_deg  side lean, positive = leaning right
+    nose_deg  positive = nose up
+
+  Button
+    Press and hold 1.5 s while off      power on (standby)
+    Hold 2 s, then release              start / stop recording
+    Short press (standby only)          zero the lean angle (bike upright and still)
+    Hold 5 s                            power off
+*/
+
+#include <TinyGPSPlus.h>
+#include <Adafruit_NeoPixel.h>
+#include <Preferences.h>
+#include <SPI.h>
+#include <SD.h>
+#include <Wire.h>
+#include <time.h>
+#include <RTClib.h>
+#include <driver/rtc_io.h>
+#include <esp_sleep.h>
+
+// --- Pins ---
+#define GPS_RX     17     // ESP32 RX <- GPS TX
+#define GPS_TX     18     // ESP32 TX -> GPS RX
+#define BNO_RX     5      // ESP32 RX <- BNO055 SCL
+#define BNO_TX     4      // ESP32 TX -> BNO055 SDA
+#define LED_PIN    6
+#define LED_COUNT  12
+#define SD_CS      10
+#define SD_MOSI    11     // to the card's DI
+#define SD_SCK     12     // to the card's CLK
+#define SD_MISO    13     // from the card's DO
+#define SD_LED     42     // on while recording
+#define BTN_PIN    7
+#define STATUS_LED 14
+#define HOLD_WAKE_MS   1500
+#define HOLD_REC_MS    2000
+#define HOLD_OFF_MS    5000
+#define ZERO_BTN   0      // BOOT button on the DevKit
+#define TZ_RULE "EET-2EEST,M3.5.0/3,M10.5.0/4"   // Cyprus / Greece / Romania, summer time automatic
+#define RTC_SDA    8
+#define RTC_SCL    9
+
+// --- Settings ---
+#define GPS_BOOT_BAUD  9600    // module default
+#define GPS_BAUD       57600   // speed we switch it to
+#define GPS_RATE_MS    100     // 100 = 10 Hz, 200 = 5 Hz, 1000 = 1 Hz
+#define ZERO_SAMPLES   50      // about 1 second of averaging
+#define LOG_EVERY_MS   100     // 100 = 10 rows per second
+#define FLUSH_EVERY_MS 1000    // a power cut loses about this much
+#define NO_TIME_WAIT_MS   10000   // no GPS fix and no RTC time: use a numbered file after this
+#define RTC_SYNC_EVERY_MS 600000  // re-set the RTC from GPS every 10 minutes
+#define RAW_NMEA       false   // true = dump the raw GPS sentences only
+#define FUSION_MODE    0x08    // IMU mode (no magnetometer)
+
+// --- Tuning ---
+#define DEADBAND_DEG   3.0
+#define RING_OFFSET    3
+#define RING_BRIGHTNESS 28   // 0-255 (was 40, now 30% dimmer)
+#define FLIP_ROLL      true
+#define FLIP_PITCH     false
+
+// --- Timing ---
+#define IMU_EVERY_MS        20     // IMU read + ring update (50 Hz)
+#define IMU_PRINT_EVERY_MS  200
+#define GPS_PRINT_EVERY_MS  1000
+
+TinyGPSPlus gps;
+HardwareSerial gpsSerial(1);
+HardwareSerial bnoSerial(2);
+Adafruit_NeoPixel ring(LED_COUNT, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+bool bnoOk = false;
+
+Preferences prefs;
+float rollZero = 0, pitchZero = 0;
+float rollSum = 0, pitchSum = 0;
+int   zeroLeft = 0;            // samples still to collect
+uint32_t gpsFixes = 0;         // counted to show the real GPS rate
+
+// Latest IMU values, filled by handleImu() and saved by logRow()
+struct ImuData {
+  float lean, nose, ax, ay, az, lx, ly, lz, gx, gy, gz;
+} imu;
+bool imuFresh = false;
+
+File logFile;
+bool sdOk = false;
+bool recording = false;        // false = standby
+uint32_t recRequestedAt = 0;   // when recording was asked for
+
+RTC_DS3231 rtc;
+bool rtcOk = false;            // the RTC chip answered
+bool rtcTimeValid = false;     // and holds a believable time (UTC)
+uint32_t heldMs = 0;           // how long the button has been held
+
+// UTC -> local time (TZ_RULE) as a struct tm
+void toLocal(int Y, int M, int D, int h, int mi, int s, struct tm &out) {
+  time_t t = DateTime(Y, M, D, h, mi, s).unixtime();
+  localtime_r(&t, &out);
+}
+
+// ---------------- BNO055 over UART ----------------
+
+bool bnoWrite(uint8_t reg, uint8_t val) {
+  for (int tries = 0; tries < 5; tries++) {
+    while (bnoSerial.available()) bnoSerial.read();
+    uint8_t cmd[5] = {0xAA, 0x00, reg, 1, val};
+    bnoSerial.write(cmd, 5);
+    uint8_t resp[2];
+    if (bnoSerial.readBytes(resp, 2) == 2 && resp[0] == 0xEE && resp[1] == 0x01) return true;
+    delay(10);
+  }
+  return false;
+}
+
+bool bnoRead(uint8_t reg, uint8_t *buf, uint8_t len) {
+  for (int tries = 0; tries < 5; tries++) {
+    while (bnoSerial.available()) bnoSerial.read();
+    uint8_t cmd[4] = {0xAA, 0x01, reg, len};
+    bnoSerial.write(cmd, 4);
+    uint8_t hdr[2];
+    if (bnoSerial.readBytes(hdr, 2) == 2 && hdr[0] == 0xBB && hdr[1] == len) {
+      if (bnoSerial.readBytes(buf, len) == len) return true;
+    }
+    delay(10);
+  }
+  return false;
+}
+
+static inline int16_t s16(const uint8_t *p) { return (int16_t)(p[0] | (p[1] << 8)); }
+
+void initBno() {
+  bnoSerial.begin(115200, SERIAL_8N1, BNO_RX, BNO_TX);
+  bnoSerial.setTimeout(100);
+  delay(700);
+
+  uint8_t id = 0;
+  if (!bnoRead(0x00, &id, 1) || id != 0xA0) {
+    Serial.println("BNO055 not found. Check PS1->VIN, wiring, and TX/RX order.");
+    ring.fill(ring.Color(255, 0, 0));
+    ring.show();
+    return;                        // GPS keeps running without the IMU
+  }
+
+  bnoWrite(0x3D, 0x00);
+  delay(25);
+  bnoWrite(0x3E, 0x00);          // normal power (it is suspended after power off)
+  delay(25);
+  bnoWrite(0x3D, FUSION_MODE);
+  delay(25);
+  bnoOk = true;
+  Serial.println("BNO055 ready");
+}
+
+// ---------------- Zeroing ----------------
+
+void startZero() {
+  rollSum = pitchSum = 0;
+  zeroLeft = ZERO_SAMPLES;
+  Serial.println("Zeroing... keep the bike upright and still");
+}
+
+void collectZero(float roll, float pitch) {
+  if (zeroLeft == 0) return;
+  rollSum  += roll;
+  pitchSum += pitch;
+  if (--zeroLeft > 0) return;
+
+  rollZero  = rollSum / ZERO_SAMPLES;
+  pitchZero = pitchSum / ZERO_SAMPLES;
+  prefs.putFloat("roll", rollZero);      // survives power-off
+  prefs.putFloat("pitch", pitchZero);
+  Serial.printf("Zero saved: roll %.1f  pitch %.1f\n", rollZero, pitchZero);
+}
+
+void checkZeroRequest() {
+  static bool wasDown = false;
+  bool down = digitalRead(ZERO_BTN) == LOW;
+  if (down && !wasDown) startZero();
+  wasDown = down;
+
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'z' || c == 'Z') startZero();
+  }
+}
+
+// ---------------- LED ring ----------------
+
+void updateRing(float roll, float pitch) {
+  for (int i = 0; i < LED_COUNT; i++) ring.setPixelColor(i, 0, 0, 255);
+
+  if (sqrt(roll * roll + pitch * pitch) > DEADBAND_DEG) {
+    float angle = atan2(roll, pitch) * 180.0 / PI;
+    if (angle < 0) angle += 360.0;
+
+    int led   = ((int)round(angle / (360.0 / LED_COUNT)) + RING_OFFSET) % LED_COUNT;
+    int left  = (led + LED_COUNT - 1) % LED_COUNT;
+    int right = (led + 1) % LED_COUNT;
+
+    ring.setPixelColor(left,  128, 0, 128);
+    ring.setPixelColor(right, 128, 0, 128);
+    ring.setPixelColor(led,   255, 0, 0);
+  }
+  ring.show();
+}
+
+// ---------------- IMU task ----------------
+
+void handleImu() {
+  static uint32_t lastPrint = 0;
+
+  // One burst read: registers 0x08..0x2D (38 bytes)
+  //   offset 0  accel   (m/s^2 x100)
+  //   offset 12 gyro    (deg/s x16)
+  //   offset 18 euler   (deg x16: heading, roll, pitch)
+  //   offset 32 linear accel, gravity removed (m/s^2 x100)
+  uint8_t d[38];
+  if (!bnoRead(0x08, d, 38)) return;
+
+  float ax = s16(&d[0])  / 100.0, ay = s16(&d[2])  / 100.0, az = s16(&d[4])  / 100.0;
+  float gx = s16(&d[12]) / 16.0,  gy = s16(&d[14]) / 16.0,  gz = s16(&d[16]) / 16.0;
+  float heading = s16(&d[18]) / 16.0;
+  float roll    = s16(&d[20]) / 16.0;
+  float pitch   = s16(&d[22]) / 16.0;
+  float lx = s16(&d[32]) / 100.0, ly = s16(&d[34]) / 100.0, lz = s16(&d[36]) / 100.0;
+
+  if (FLIP_ROLL)  roll  = -roll;
+  if (FLIP_PITCH) pitch = -pitch;
+
+  collectZero(roll, pitch);      // uses the un-zeroed angles
+  roll  -= rollZero;
+  pitch -= pitchZero;
+
+  // The box is mounted with its X axis pointing forward, so the BNO055's
+  // "pitch" is the bike's side lean and its "roll" is nose up/down.
+  float lean = -pitch;           // + = leaning right
+  float nose = -roll;            // + = nose up
+
+  if (zeroLeft > 0) {            // zeroing: whole ring green for about a second
+    ring.fill(ring.Color(0, 255, 0));
+    ring.show();
+  } else {
+    updateRing(roll, pitch);
+  }
+  imu = {lean, nose, ax, ay, az, lx, ly, lz, gx, gy, gz};
+  imuFresh = true;
+
+  if (RAW_NMEA || millis() - lastPrint < IMU_PRINT_EVERY_MS) return;
+  lastPrint = millis();
+
+  float totalG = sqrt(ax * ax + ay * ay + az * az) / 9.80665;   // includes gravity
+  float linG   = sqrt(lx * lx + ly * ly + lz * lz) / 9.80665;   // gravity removed
+
+  uint8_t cal = 0;
+  bnoRead(0x35, &cal, 1);
+
+  Serial.printf("IMU | Lean %6.1f  Nose %6.1f  Head %6.1f | "
+                "Acc X %6.2f Y %6.2f Z %6.2f m/s2 (%.2f g) | "
+                "Lin X %6.2f Y %6.2f Z %6.2f m/s2 (%.2f g) | "
+                "Gyro X %7.1f Y %7.1f Z %7.1f dps | "
+                "Cal S%d G%d A%d\n",
+                lean, nose, heading,
+                ax, ay, az, totalG,
+                lx, ly, lz, linG,
+                gx, gy, gz,
+                (cal >> 6) & 3, (cal >> 4) & 3, (cal >> 2) & 3);
+}
+
+// ---------------- GPS task ----------------
+
+void readGps() {
+  while (gpsSerial.available()) {
+    char c = gpsSerial.read();
+    if (RAW_NMEA) Serial.write(c);
+    if (gps.encode(c) && gps.time.isUpdated()) {
+      static uint32_t lastTime = 0xFFFFFFFF;
+      uint32_t t = gps.time.value();          // includes hundredths
+      if (t != lastTime) { lastTime = t; gpsFixes++; }
+    }
+  }
+}
+
+// Adds the $, checksum and line ending to a PMTK command
+void sendPMTK(const char *body) {
+  uint8_t sum = 0;
+  for (const char *p = body; *p; p++) sum ^= *p;
+  gpsSerial.printf("$%s*%02X\r\n", body, sum);
+  gpsSerial.flush();
+  delay(100);
+}
+
+void initGps() {
+  // Tell the module to change speed. If it is already fast, it ignores this.
+  gpsSerial.begin(GPS_BOOT_BAUD, SERIAL_8N1, GPS_RX, GPS_TX);
+  delay(100);
+  char cmd[64];
+  snprintf(cmd, sizeof(cmd), "PMTK251,%d", GPS_BAUD);
+  sendPMTK(cmd);
+  gpsSerial.end();
+
+  gpsSerial.setRxBufferSize(1024);   // must come before begin()
+  gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX, GPS_TX);
+  delay(100);
+
+  sendPMTK("PMTK314,0,1,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0");   // RMC + GGA only
+  snprintf(cmd, sizeof(cmd), "PMTK300,%d,0,0,0,0", GPS_RATE_MS);
+  sendPMTK(cmd);                                               // position calculation rate
+  snprintf(cmd, sizeof(cmd), "PMTK220,%d", GPS_RATE_MS);
+  sendPMTK(cmd);                                               // output rate
+}
+
+void printGps() {
+  if (gps.charsProcessed() < 10) {
+    Serial.println("GPS | No data. Check wiring, or swap GPS_RX / GPS_TX.");
+    return;
+  }
+
+  static uint32_t lastFixes = 0, lastMs = 0;
+  float hz = (gpsFixes - lastFixes) * 1000.0 / (millis() - lastMs);
+  lastFixes = gpsFixes;
+  lastMs = millis();
+
+  Serial.printf("GPS | Rate: %.0f Hz  Chars: %lu  Good: %lu  Checksum fails: %lu",
+                hz, gps.charsProcessed(), gps.passedChecksum(), gps.failedChecksum());
+
+  if (gps.satellites.isValid())
+    Serial.printf(" | Sats: %d  HDOP: %.1f", (int)gps.satellites.value(), gps.hdop.hdop());
+  else
+    Serial.print(" | Sats: unknown");
+
+  // age() catches a lost fix: isValid() stays true after the first one
+  if (gps.location.isValid() && gps.location.age() < 2000) {
+    Serial.printf(" | FIX Lat: %.6f  Lng: %.6f  Alt: %.1f m  Speed: %.1f km/h  Course: %.0f",
+                  gps.location.lat(), gps.location.lng(),
+                  gps.altitude.meters(), gps.speed.kmph(), gps.course.deg());
+  } else {
+    Serial.print(" | No fix");
+  }
+
+  if (gps.time.isValid() && gps.date.isValid())
+    Serial.printf(" | UTC %04d-%02d-%02d %02d:%02d:%02d",
+                  gps.date.year(), gps.date.month(), gps.date.day(),
+                  gps.time.hour(), gps.time.minute(), gps.time.second());
+
+  if (rtcOk && rtcTimeValid) {
+    DateTime n = rtc.now();
+    struct tm lt;
+    toLocal(n.year(), n.month(), n.day(), n.hour(), n.minute(), n.second(), lt);
+    Serial.printf(" | Local %04d-%02d-%02d %02d:%02d:%02d",
+                  lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec);
+  } else {
+    Serial.print(rtcOk ? " | RTC not set" : " | RTC not found");
+  }
+  Serial.println();
+}
+
+// ---------------- RTC (DS3231) ----------------
+
+void initRtc() {
+  Wire.begin(RTC_SDA, RTC_SCL);
+  rtcOk = rtc.begin(&Wire);
+  if (!rtcOk) {
+    Serial.println("RTC not found. Check SDA/SCL and 3V3. Carrying on without it.");
+    return;
+  }
+  rtcTimeValid = !rtc.lostPower() && rtc.now().year() >= 2025;
+  if (rtcTimeValid) {
+    DateTime n = rtc.now();
+    struct tm lt;
+    toLocal(n.year(), n.month(), n.day(), n.hour(), n.minute(), n.second(), lt);
+    Serial.printf("RTC ready: %04d-%02d-%02d %02d:%02d:%02d local\n",
+                  lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec);
+  } else {
+    Serial.println("RTC found, time not set yet. It is set from GPS at the first fix.");
+  }
+}
+
+// Sets the RTC from GPS: at the first fix, then every RTC_SYNC_EVERY_MS
+void syncRtc() {
+  static uint32_t lastSync = 0;
+  if (!rtcOk) return;
+  if (lastSync && millis() - lastSync < RTC_SYNC_EVERY_MS) return;
+  if (gps.location.age() >= 2000 || gps.date.age() >= 2000) return;     // needs a live fix
+  if (!gps.date.isValid() || !gps.time.isValid()) return;
+  if (gps.date.year() < 2025 || gps.date.year() >= 2080) return;
+
+  DateTime g(gps.date.year(), gps.date.month(), gps.date.day(),
+             gps.time.hour(), gps.time.minute(), gps.time.second());
+  if (!rtcTimeValid || labs((long)g.unixtime() - (long)rtc.now().unixtime()) > 1) {
+    rtc.adjust(g);
+    Serial.println("RTC set from GPS");
+  }
+  rtcTimeValid = true;
+  lastSync = millis();
+}
+
+// Best UTC time we have: GPS while it has a fix, otherwise the RTC
+bool bestTime(int &Y, int &M, int &D, int &h, int &mi, int &s) {
+  if (gps.location.age() < 2000 && gps.date.isValid() && gps.time.isValid() &&
+      gps.date.year() >= 2025 && gps.date.year() < 2080) {
+    Y = gps.date.year();  M = gps.date.month();  D = gps.date.day();
+    h = gps.time.hour();  mi = gps.time.minute(); s = gps.time.second();
+    return true;
+  }
+  if (rtcOk && rtcTimeValid) {
+    DateTime n = rtc.now();
+    Y = n.year();  M = n.month();  D = n.day();
+    h = n.hour();  mi = n.minute(); s = n.second();
+    return true;
+  }
+  return false;
+}
+
+// ---------------- SD logging ----------------
+
+void initSd() {
+  SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+  sdOk = SD.begin(SD_CS);
+  Serial.println(sdOk ? "SD card ready" : "SD card not found. Check wiring and FAT32 format.");
+}
+
+// Named after the LOCAL time (from the GPS fix or the RTC). With neither, after
+// NO_TIME_WAIT_MS it falls back to /ride_test_001.csv, 002, ...
+void openLog() {
+  char name[48];
+  int Y, M, D, h, mi, s;
+  if (bestTime(Y, M, D, h, mi, s)) {
+    struct tm lt;
+    toLocal(Y, M, D, h, mi, s, lt);
+    snprintf(name, sizeof(name), "/ride_%04d%02d%02d_%02d%02d%02d.csv",
+             lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec);
+  } else if (millis() - recRequestedAt >= NO_TIME_WAIT_MS) {
+    int i = 1;
+    do { snprintf(name, sizeof(name), "/ride_test_%03d.csv", i++); } while (SD.exists(name) && i < 1000);
+  } else {
+    return;
+  }
+
+  logFile = SD.open(name, FILE_WRITE);
+  if (!logFile) {
+    Serial.println("Could not create the log file");
+    sdOk = false;
+    return;
+  }
+  logFile.println("ms,utc,lat,lng,alt_m,speed_kmh,course,sats,hdop,"
+                  "lean_deg,nose_deg,ax,ay,az,lin_x,lin_y,lin_z,gx,gy,gz");
+  digitalWrite(SD_LED, HIGH);
+  Serial.printf("Recording to %s\n", name);
+}
+
+void logRow() {
+  if (!recording || !sdOk) return;
+  if (!logFile) { openLog(); return; }
+
+  char row[300];
+  int n = snprintf(row, sizeof(row), "%lu,", millis());
+  if (gps.location.age() < 2000 && gps.time.age() < 2000)   // GPS time only while it has a fix
+    n += snprintf(row + n, sizeof(row) - n, "%02d:%02d:%02d.%02d,",
+                  gps.time.hour(), gps.time.minute(), gps.time.second(), gps.time.centisecond());
+  else
+    n += snprintf(row + n, sizeof(row) - n, ",");
+
+  if (gps.location.age() < 2000)
+    n += snprintf(row + n, sizeof(row) - n, "%.6f,%.6f,%.1f,%.1f,%.1f,%d,%.1f,",
+                  gps.location.lat(), gps.location.lng(), gps.altitude.meters(),
+                  gps.speed.kmph(), gps.course.deg(),
+                  (int)gps.satellites.value(), gps.hdop.hdop());
+  else
+    n += snprintf(row + n, sizeof(row) - n, ",,,,,,,");   // no fix: leave blank
+
+  if (imuFresh)
+    snprintf(row + n, sizeof(row) - n,
+             "%.1f,%.1f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f",
+             imu.lean, imu.nose, imu.ax, imu.ay, imu.az,
+             imu.lx, imu.ly, imu.lz, imu.gx, imu.gy, imu.gz);
+  else
+    snprintf(row + n, sizeof(row) - n, ",,,,,,,,,,");     // no IMU data
+  imuFresh = false;
+
+  static uint32_t lastFlush = 0;
+  bool ok = logFile.println(row) > 0;
+  if (ok && millis() - lastFlush >= FLUSH_EVERY_MS) {
+    lastFlush = millis();
+    logFile.flush();
+    ok = !logFile.getWriteError();
+  }
+  if (!ok) {
+    Serial.println("SD write failed, recording stopped");
+    logFile.close();
+    sdOk = false;
+    recording = false;
+    digitalWrite(SD_LED, LOW);
+  }
+}
+
+void startRecording() {
+  if (!sdOk) { SD.end(); initSd(); }
+  if (!sdOk) return;
+  recording = true;
+  recRequestedAt = millis();
+  Serial.println("Recording on (file opens once the time is known)");
+}
+
+void stopRecording() {
+  if (logFile) logFile.close();
+  recording = false;
+  digitalWrite(SD_LED, LOW);
+  Serial.println("Standby");
+}
+
+// ---------------- Button and power ----------------
+
+void sleepNow() {
+  while (digitalRead(BTN_PIN) == LOW) delay(10);   // or it would wake straight away
+  delay(50);
+  rtc_gpio_pullup_en((gpio_num_t)BTN_PIN);
+  rtc_gpio_pulldown_dis((gpio_num_t)BTN_PIN);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)BTN_PIN, 0);
+  esp_deep_sleep_start();                          // waking restarts from setup()
+}
+
+void powerOff() {
+  Serial.println("Powering off");
+  if (recording) stopRecording();
+  SD.end();
+  ring.clear();
+  ring.show();
+  digitalWrite(STATUS_LED, LOW);
+  if (bnoOk) {
+    bnoWrite(0x3D, 0x00);
+    delay(25);
+    bnoWrite(0x3E, 0x02);                          // IMU suspend
+  }
+  sendPMTK("PMTK161,0");                           // GPS standby
+  sleepNow();
+}
+
+// After a button wake, only carry on if the button is still held
+void checkWake() {
+  rtc_gpio_deinit((gpio_num_t)BTN_PIN);
+  pinMode(BTN_PIN, INPUT_PULLUP);
+  if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_EXT0) return;
+
+  uint32_t start = millis();
+  while (millis() - start < HOLD_WAKE_MS) {
+    if (digitalRead(BTN_PIN) == HIGH) sleepNow();  // accidental bump
+    delay(10);
+  }
+  digitalWrite(STATUS_LED, HIGH);
+  while (digitalRead(BTN_PIN) == LOW) delay(10);
+}
+
+void checkButton() {
+  static uint32_t downAt = 0;
+
+  if (digitalRead(BTN_PIN) == LOW) {
+    if (downAt == 0) downAt = millis();
+    heldMs = millis() - downAt;
+    if (heldMs >= HOLD_OFF_MS) powerOff();
+    return;
+  }
+
+  if (heldMs >= HOLD_REC_MS) {
+    if (recording) stopRecording();
+    else           startRecording();
+  } else if (heldMs >= 50 && heldMs < 1000 && !recording && zeroLeft == 0) {
+    startZero();                 // short press in standby
+  }
+  downAt = 0;
+  heldMs = 0;
+}
+
+//  held 2 s+ : very fast flicker (let go now)
+//  recording : solid, or fast blink while waiting for GPS
+//  standby   : short flash every 2 s
+void updateStatusLed() {
+  uint32_t t = millis();
+  bool on;
+  if (heldMs >= HOLD_REC_MS) on = (t / 50) % 2;
+  else if (recording)        on = logFile ? true : (t / 200) % 2;
+  else                       on = (t % 2000) < 150;
+  digitalWrite(STATUS_LED, on);
+}
+
+// ---------------- Main ----------------
+
+void setup() {
+  Serial.begin(115200);
+  setenv("TZ", TZ_RULE, 1);
+  tzset();
+
+  pinMode(STATUS_LED, OUTPUT);
+  checkWake();
+
+  ring.begin();
+  ring.setBrightness(RING_BRIGHTNESS);
+  ring.show();
+
+  pinMode(ZERO_BTN, INPUT_PULLUP);
+  prefs.begin("logger", false);
+  rollZero  = prefs.getFloat("roll", 0);
+  pitchZero = prefs.getFloat("pitch", 0);
+
+  pinMode(SD_LED, OUTPUT);
+  digitalWrite(SD_LED, LOW);
+
+  initRtc();
+  initBno();
+  initSd();
+  initGps();
+  Serial.println("GPS started");
+}
+
+void loop() {
+  static uint32_t lastImu = 0;
+  static uint32_t lastGpsPrint = 0;
+
+  readGps();   // runs every pass, so no delay() in loop
+  checkZeroRequest();
+  checkButton();
+  updateStatusLed();
+
+  if (bnoOk && millis() - lastImu >= IMU_EVERY_MS) {
+    lastImu = millis();
+    handleImu();
+  }
+
+  static uint32_t lastLog = 0;
+  if (millis() - lastLog >= LOG_EVERY_MS) {
+    lastLog = millis();
+    logRow();
+  }
+
+  static uint32_t lastRtcCheck = 0;
+  if (millis() - lastRtcCheck >= 1000) {
+    lastRtcCheck = millis();
+    syncRtc();
+  }
+
+  if (!RAW_NMEA && millis() - lastGpsPrint >= GPS_PRINT_EVERY_MS) {
+    lastGpsPrint = millis();
+    printGps();
+  }
+}
