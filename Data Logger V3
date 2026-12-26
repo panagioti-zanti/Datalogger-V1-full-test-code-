@@ -801,7 +801,7 @@ void updateLeds() {
     else                       status = (t % 2000) < 150;
     sd = recording && logFile;
   }
-  danalogWrite(STATUS_LED, status ? LED_BRIGHTNESS : 0);
+  analogWrite(STATUS_LED, status ? LED_BRIGHTNESS : 0);
   analogWrite(SD_LED, sd ? LED_BRIGHTNESS : 0);
 }
 
