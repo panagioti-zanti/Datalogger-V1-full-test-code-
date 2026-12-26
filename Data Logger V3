@@ -89,7 +89,7 @@
 #define FUSION_MODE    0x08    // IMU mode (no magnetometer)
 
 // --- Tuning ---
-#define X_AXIS_POINTS  -1     // box X arrow: 1 = towards the front, -1 = towards the back
+#define X_AXIS_POINTS  1     // box X arrow: 1 = towards the front, -1 = towards the back
 #define LEAN_TAU       3.0    // seconds: how slowly GPS speed + turn rate corrects the gyro
 #define NOSE_TAU       3.0    // same for the nose angle
 #define STOPPED_MS     1.5    // m/s: below this the accelerometer alone gives the angles
